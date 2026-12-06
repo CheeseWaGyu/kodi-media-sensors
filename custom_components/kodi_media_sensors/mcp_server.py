@@ -679,6 +679,11 @@ def _tool_error_result(message: str) -> dict:
 
 async def _async_call_tool(hass: HomeAssistant, params: dict) -> dict:
     name = params.get("name")
+    if not isinstance(name, str):
+        # A non-string name (list/dict/…) would raise TypeError as an
+        # unhashable dict key below — outside the try — and surface as
+        # an HTTP 500 instead of a tool error.
+        return _tool_error_result("Tool name must be a string")
     tool = _TOOLS_BY_NAME.get(name)
     if tool is None:
         return _tool_error_result(f"Unknown tool: {name}")
@@ -725,9 +730,10 @@ async def handle_mcp_message(
     params = payload.get("params") or {}
 
     # Structural validation before dispatch: a malformed request gets a
-    # JSON-RPC error, never an unhandled exception (HTTP 500).
+    # JSON-RPC error, never an unhandled exception (HTTP 500). The
+    # jsonrpc field is required and must be exactly "2.0".
     if (
-        ("jsonrpc" in payload and payload.get("jsonrpc") != "2.0")
+        payload.get("jsonrpc") != "2.0"
         or not isinstance(method, str)
         or not method
         or not isinstance(params, dict)

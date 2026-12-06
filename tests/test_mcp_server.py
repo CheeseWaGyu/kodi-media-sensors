@@ -309,3 +309,14 @@ def test_wrong_jsonrpc_version_is_invalid_request(hass, token):
     )
     assert status == 400
     assert body["error"]["code"] == -32600
+
+
+def test_non_string_tool_name_is_tool_error_not_500(hass, token):
+    result = tool_call(hass, token, ["kodi_search"], {"query": "x"})
+    assert result["isError"] is True
+
+
+def test_missing_jsonrpc_field_is_invalid_request(hass, token):
+    status, body = call(hass, token, {"id": 11, "method": "ping", "params": {}})
+    assert status == 400
+    assert body["error"]["code"] == -32600
