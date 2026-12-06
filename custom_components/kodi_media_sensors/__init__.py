@@ -29,6 +29,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_setup_websocket(hass)
     _LOGGER.info("WebSocket kodi_media_sensors commands registered.")
 
+    # Register the MCP endpoint (once per HA instance; guarded inside).
+    from .mcp_server import async_register_mcp
+
+    await async_register_mcp(hass)
+
     return True
 
 

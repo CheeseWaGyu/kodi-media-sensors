@@ -641,6 +641,141 @@ async def websocket_playlist_add_playlist(
         )
 
 
+async def _async_play_item_detailed(
+    hass: HomeAssistant, entity_id: str, item_id, item_name: str
+) -> tuple[bool, str | None]:
+    """Play an item: insert it after the current item, then open it.
+
+    Returns (success, error_code) where error_code is one of
+    "insert_failed" / "play_failed" on failure, None on success.
+    Channels (item_name == "channelid") are opened directly.
+    """
+    if item_name == "channelid":
+        opened = await async_call_method(
+            hass, entity_id, "Player.Open", item={"channelid": item_id}
+        )
+        if opened:
+            return True, None
+        _LOGGER.error("Failed to open channel %s", item_id)
+        return False, "play_failed"
+
+    playlist_id = await _async_get_active_playlist_id(hass, entity_id)
+    active_player_id = await _async_get_active_player_id(hass, entity_id)
+
+    if playlist_id is None:
+        playlist_id = 0 if item_name == "songid" else 1
+
+    playlist_items = await _async_fetch_playlist(hass, entity_id, playlist_id) or []
+
+    current_index = -1
+    if active_player_id is not None:
+        current_index = await _async_get_active_item_index(
+            hass, entity_id, active_player_id
+        )
+    else:
+        active_player_id = _get_default_player_id(item_name)
+
+    if current_index != -1:
+        insert_index = current_index + 1
+    else:
+        insert_index = len(playlist_items)
+
+    inserted = await async_call_method(
+        hass,
+        entity_id,
+        "Playlist.Insert",
+        playlistid=playlist_id,
+        position=insert_index,
+        item={item_name: item_id},
+    )
+
+    if not inserted:
+        _LOGGER.error(
+            "Failed to insert item %s %s into playlist %d",
+            item_name,
+            item_id,
+            playlist_id,
+        )
+        return False, "insert_failed"
+
+    opened = await async_call_method(
+        hass,
+        entity_id,
+        "Player.Open",
+        item={"playlistid": playlist_id, "position": insert_index},
+    )
+
+    if not opened:
+        _LOGGER.error(
+            "Failed to open player for playlist %d at position %d",
+            playlist_id,
+            insert_index,
+        )
+        return False, "play_failed"
+
+    return True, None
+
+
+async def _async_play_item(
+    hass: HomeAssistant, entity_id: str, item_id, item_name: str
+) -> bool:
+    """Play an item (see _async_play_item_detailed). Returns success."""
+    success, _ = await _async_play_item_detailed(hass, entity_id, item_id, item_name)
+    return success
+
+
+async def _async_add_item(
+    hass: HomeAssistant,
+    entity_id: str,
+    item_id,
+    item_name: str,
+    position: str = "last",
+) -> bool:
+    """Insert an item into the active (or default) playlist.
+
+    The default playlist is resolved BEFORE any use: 0 for
+    songid/albumid, 1 otherwise. With position "last" the item is
+    appended after the current playlist items; otherwise it is
+    inserted at index 1.
+    """
+    playlist_id = await _async_get_active_playlist_id(hass, entity_id)
+
+    if playlist_id is None:
+        playlist_id = 0 if item_name in ["songid", "albumid"] else 1
+
+    index = 1
+    if position == "last":
+        items = await async_call_method(
+            hass,
+            entity_id,
+            "Playlist.GetItems",
+            playlistid=playlist_id,
+        )
+        items_list = items.get("items", []) if items else []
+        index = len(items_list)
+
+    inserted = await async_call_method(
+        hass,
+        entity_id,
+        "Playlist.Insert",
+        playlistid=playlist_id,
+        position=index,
+        item={item_name: item_id},
+    )
+
+    if not inserted:
+        _LOGGER.error(
+            "Failed to add item %s %s into playlist %d at position %d",
+            item_name,
+            item_id,
+            playlist_id,
+            index,
+        )
+        return False
+
+    return True
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "kodi_media_sensors/playlist_play_item",
@@ -668,73 +803,20 @@ async def websocket_playlist_play_item(
     item_name = msg["item_name"]
     kodi_entity_id = _get_kodi_entity_id_from_entry(hass, entry_id)
 
-    if item_name == "channelid":
-        opened = await async_call_method(
-            hass, kodi_entity_id, "Player.Open", item={"channelid": item_id}
-        )
-    else:
-        playlist_id = await _async_get_active_playlist_id(hass, kodi_entity_id)
-        active_player_id = await _async_get_active_player_id(hass, kodi_entity_id)
+    success, error_code = await _async_play_item_detailed(
+        hass, kodi_entity_id, item_id, item_name
+    )
 
-        if playlist_id is None:
-            playlist_id = 0 if item_name == "songid" else 1
-
-        playlist_items = (
-            await _async_fetch_playlist(hass, kodi_entity_id, playlist_id) or []
-        )
-
-        current_index = -1
-        if active_player_id is not None:
-            current_index = await _async_get_active_item_index(
-                hass, kodi_entity_id, active_player_id
-            )
-        else:
-            active_player_id = _get_default_player_id(item_name)
-
-        if current_index != -1:
-            insert_index = current_index + 1
-        else:
-            insert_index = len(playlist_items)
-
-        inserted = await async_call_method(
-            hass,
-            kodi_entity_id,
-            "Playlist.Insert",
-            playlistid=playlist_id,
-            position=insert_index,
-            item={item_name: item_id},
-        )
-
-        if not inserted:
-            _LOGGER.error(
-                "Failed to insert item %s %d into playlist %d",
-                item_name,
-                item_id,
-                playlist_id,
-            )
-            connection.send_error(
-                msg["id"],
-                "insert_failed",
-                f"Failed to insert {item_name} into playlist",
-            )
-            return
-
-        opened = await async_call_method(
-            hass,
-            kodi_entity_id,
-            "Player.Open",
-            item={"playlistid": playlist_id, "position": insert_index},
-        )
-
-    if opened:
+    if success:
         hass.bus.async_fire(f"{DOMAIN}_playlist_updated", {"entry_id": entry_id})
         connection.send_result(msg["id"])
-    else:
-        _LOGGER.error(
-            "Failed to open player for playlist %d at position %d",
-            playlist_id,
-            insert_index,
+    elif error_code == "insert_failed":
+        connection.send_error(
+            msg["id"],
+            "insert_failed",
+            f"Failed to insert {item_name} into playlist",
         )
+    else:
         connection.send_error(
             msg["id"], "play_failed", "Failed to start playback of the inserted item"
         )
@@ -768,47 +850,16 @@ async def websocket_playlist_add_item(
     kodi_entity_id = _get_kodi_entity_id_from_entry(hass, entry_id)
     item_id = msg["item_id"]
     item_name = msg["item_name"]
-    position = msg["position"] or "last"
+    position = msg.get("position") or "last"
 
-    playlist_id = await _async_get_active_playlist_id(hass, kodi_entity_id)
-
-    index = 1;
-    if position == "last":
-        items = await async_call_method(
-            hass,
-            kodi_entity_id,
-            "Playlist.GetItems",
-            playlistid=playlist_id,
-        )
-        items_list = items.get("items", []) if items else []
-        playlist_length = len(items_list)
-        index = playlist_length
-
-
-    if playlist_id is None:
-        playlist_id = 0 if item_name in ["songid", "albumid"] else 1
-
-    inserted = await async_call_method(
-        hass,
-        kodi_entity_id,
-        "Playlist.Insert",
-        playlistid=playlist_id,
-        position=index,
-        item={item_name: item_id},
+    inserted = await _async_add_item(
+        hass, kodi_entity_id, item_id, item_name, position
     )
-
 
     if inserted:
         hass.bus.async_fire(f"{DOMAIN}_playlist_updated", {"entry_id": entry_id})
         connection.send_result(msg["id"])
     else:
-        _LOGGER.error(
-            "Failed to add item %s %d into playlist %d at position %d",
-            item_name,
-            item_id,
-            playlist_id,
-            index,
-        )
         connection.send_error(
             msg["id"], "add_failed", f"Failed to insert {item_name} into playlist"
         )
