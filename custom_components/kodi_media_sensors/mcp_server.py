@@ -23,6 +23,7 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import secrets
 from pathlib import Path
 from typing import Any
@@ -111,6 +112,30 @@ class _ToolError(Exception):
 # ---------------------------------------------------------------------------
 
 
+def _write_token_file(token_file: Path, token: str) -> None:
+    """Write the token file with owner-only permissions (0600).
+
+    The file must never be group/world-readable: anyone who can read
+    it can call every MCP tool, including playback control. The mode
+    is set explicitly at creation instead of relying on the process
+    umask, and re-asserted for pre-existing files by the caller.
+    """
+    fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (token + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _restrict_token_file(token_file: Path) -> None:
+    """Best-effort tightening of an existing token file to 0600."""
+    try:
+        if token_file.is_file() and (token_file.stat().st_mode & 0o777) != 0o600:
+            os.chmod(token_file, 0o600)
+    except OSError as err:
+        _LOGGER.warning("Could not restrict MCP token file permissions: %s", err)
+
+
 async def _async_get_token(hass: HomeAssistant) -> str:
     """Return the MCP bearer token, generating and persisting it once.
 
@@ -119,18 +144,33 @@ async def _async_get_token(hass: HomeAssistant) -> str:
     (owner-provided rotation); otherwise a new token is generated,
     saved to storage, and written to the token file so the owner can
     read it on the home side. The token is never logged.
+
+    Rotation: the storage entry wins over the file once both exist.
+    To rotate, delete BOTH the storage entry and the token file (or
+    edit the file and delete the storage entry), then restart HA.
     """
     domain_data = hass.data.setdefault(DOMAIN, {})
     token = domain_data.get("mcp_token")
     if token:
         return token
 
+    token_file = Path(hass.config.config_dir) / MCP_TOKEN_FILENAME
     store = Store(hass, MCP_STORAGE_VERSION, MCP_STORAGE_KEY)
     stored = await store.async_load()
     if stored and stored.get("token"):
         token = stored["token"]
+        # Surface a silent divergence: an owner who edited only the
+        # file would otherwise believe the token had rotated.
+        try:
+            if token_file.is_file() and token_file.read_text(encoding="utf-8").strip() not in ("", token):
+                _LOGGER.warning(
+                    "MCP token file differs from the stored token; the stored "
+                    "token wins. To rotate, delete both the storage entry and "
+                    "the token file, then restart."
+                )
+        except OSError:
+            pass
     else:
-        token_file = Path(hass.config.config_dir) / MCP_TOKEN_FILENAME
         file_token = None
         if token_file.is_file():
             try:
@@ -142,11 +182,12 @@ async def _async_get_token(hass: HomeAssistant) -> str:
         else:
             token = secrets.token_urlsafe(32)
             try:
-                token_file.write_text(token + "\n", encoding="utf-8")
+                _write_token_file(token_file, token)
             except OSError as err:
                 _LOGGER.warning("Could not write MCP token file: %s", err)
         await store.async_save({"token": token})
 
+    _restrict_token_file(token_file)
     domain_data["mcp_token"] = token
     return token
 
@@ -168,8 +209,12 @@ def _resolve_entry_and_entity(hass: HomeAssistant, entity_id_arg: str | None):
     """Resolve (config_entry, kodi_entity_id) for a tool call.
 
     Defaults to the Kodi entity of the first config entry of this
-    domain. An explicit entity_id selects the entry that configured it
-    (falling back to the first entry for limits/options).
+    domain. An explicit entity_id is an allowlist check, not a
+    suggestion: it must be the Kodi entity of one of this
+    integration's config entries, otherwise the call is refused.
+    (Falling back to an arbitrary id would let the token holder drive
+    any Kodi client reachable through the HA entity registry, not
+    just the ones this integration was set up for.)
     """
     entries = hass.config_entries.async_entries(DOMAIN)
     if not entries:
@@ -179,7 +224,9 @@ def _resolve_entry_and_entity(hass: HomeAssistant, entity_id_arg: str | None):
         for entry in entries:
             if entry.data.get(CONF_KODI_ENTITY) == entity_id_arg:
                 return entry, entity_id_arg
-        return entries[0], entity_id_arg
+        raise _ToolError(
+            f"Entity {entity_id_arg} is not a Kodi entity configured in this integration"
+        )
 
     entry = entries[0]
     entity_id = entry.data.get(CONF_KODI_ENTITY)
@@ -643,8 +690,11 @@ async def _async_call_tool(hass: HomeAssistant, params: dict) -> dict:
     except _ToolError as err:
         return _tool_error_result(str(err))
     except Exception as err:  # noqa: BLE001 - report any tool failure as isError
+        # Generalized message to the client: exception text can carry
+        # internal details (hosts, paths, connection internals). The
+        # detail stays in the server log only.
         _LOGGER.error("MCP tool %s failed: %s", name, err)
-        return _tool_error_result(f"Tool {name} failed: {err}")
+        return _tool_error_result(f"Tool {name} failed")
     return _tool_result(result)
 
 
@@ -659,6 +709,7 @@ async def handle_mcp_message(
     """
     token = await _async_get_token(hass)
     if not _is_authorized(authorization, token):
+        _LOGGER.warning("MCP request rejected: missing or invalid bearer token")
         return 401, {"error": "unauthorized"}
 
     if not isinstance(payload, dict):
@@ -672,6 +723,22 @@ async def handle_mcp_message(
     is_notification = "id" not in payload
     request_id = payload.get("id")
     params = payload.get("params") or {}
+
+    # Structural validation before dispatch: a malformed request gets a
+    # JSON-RPC error, never an unhandled exception (HTTP 500).
+    if (
+        ("jsonrpc" in payload and payload.get("jsonrpc") != "2.0")
+        or not isinstance(method, str)
+        or not method
+        or not isinstance(params, dict)
+    ):
+        if is_notification:
+            return 202, None
+        return 400, {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
 
     if method == "initialize":
         requested = params.get("protocolVersion")
@@ -756,4 +823,11 @@ async def async_register_mcp(hass: HomeAssistant) -> None:
     await _async_get_token(hass)
 
     hass.http.register_view(KodiMediaSensorsMcpView(hass))
-    _LOGGER.info("Kodi Media Sensors MCP endpoint registered at %s", MCP_URL)
+    _LOGGER.info(
+        "Kodi Media Sensors MCP endpoint registered at %s. It is "
+        "authenticated by its bearer token only: reach it exclusively "
+        "over a trusted, encrypted network path (e.g. Tailscale or "
+        "TLS termination) and never expose Home Assistant's plain "
+        "HTTP port to the internet with this endpoint enabled.",
+        MCP_URL,
+    )

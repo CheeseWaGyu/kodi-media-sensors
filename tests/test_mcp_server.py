@@ -256,3 +256,56 @@ def test_kodi_unavailable_is_error_result(hass, token, kodi):
     result = tool_call(hass, token, "kodi_search", {"query": "Dune"})
     assert result["isError"] is True
     assert kodi.calls == []
+
+
+# (g) security hardening (audit follow-ups) -----------------------------------
+
+
+def test_token_file_has_owner_only_permissions(hass, token):
+    import os
+    from pathlib import Path
+
+    token_file = Path(hass.config.config_dir) / mcp_server.MCP_TOKEN_FILENAME
+    assert token_file.is_file()
+    assert os.stat(token_file).st_mode & 0o777 == 0o600
+
+
+def test_unconfigured_entity_id_is_refused(hass, token, kodi):
+    result = tool_call(
+        hass,
+        token,
+        "kodi_search",
+        {"query": "Dune", "category": "movies", "entity_id": "media_player.not_configured"},
+    )
+    assert result["isError"] is True
+    assert kodi.calls == []
+
+
+def test_tool_exception_detail_is_not_returned_to_client(hass, token, kodi):
+    def boom(params):
+        raise RuntimeError("internal-detail-10.0.0.99-do-not-leak")
+
+    kodi.results["VideoLibrary.GetMovies"] = boom
+    result = tool_call(hass, token, "kodi_search", {"query": "Dune", "category": "movies"})
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert text == "Tool kodi_search failed"
+    assert "do-not-leak" not in text
+
+
+def test_non_dict_params_is_invalid_request(hass, token):
+    status, body = call(
+        hass,
+        token,
+        {"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": ["not", "a", "dict"]},
+    )
+    assert status == 400
+    assert body["error"]["code"] == -32600
+
+
+def test_wrong_jsonrpc_version_is_invalid_request(hass, token):
+    status, body = call(
+        hass, token, {"jsonrpc": "1.0", "id": 8, "method": "ping", "params": {}}
+    )
+    assert status == 400
+    assert body["error"]["code"] == -32600

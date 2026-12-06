@@ -66,17 +66,27 @@ Exactly the ha-muse-automation-mcp pattern:
   (key `kodi_media_sensors_mcp`), and writes it to
   `<config_dir>/kodi_media_sensors_mcp_token.txt` so the owner can read
   it on the home side. The token is never logged.
+- The token file is created with mode `0600` explicitly (not left to
+  the process umask), and an existing file's mode is re-asserted to
+  `0600` on load. Anyone who can read the token can call every tool,
+  including playback control — it is not a read-only credential.
 - The owner registers it once with the MCP client through the client's
   secure credential flow (never via chat). Requests carry
   `Authorization: Bearer <token>`; the view compares with
-  `hmac.compare_digest` and answers 401 otherwise.
+  `hmac.compare_digest` and answers 401 otherwise. Failed attempts are
+  logged (without the presented value).
 - No HA user token and no Kodi credential are involved on the client
   side: inside HA, Kodi calls reuse the core Kodi integration's own
   connection via `kodi_client.async_call_method`.
-- Rotation: delete the token file / storage entry and restart, or set
-  a new value in the file before start (file wins on first load of a
-  fresh storage). (v1 keeps this simple; a config-flow rotation UI is
-  future work.)
+- Rotation: once both exist, the **storage entry wins** over the
+  file (a mismatch is logged as a warning). To rotate, delete BOTH
+  the storage entry (`.storage/kodi_media_sensors_mcp`) and the token
+  file — or edit the file and delete the storage entry — then
+  restart HA and re-register the new token with the client.
+- `entity_id` tool arguments are an allowlist: the id must be the
+  Kodi entity of one of this integration's config entries, otherwise
+  the call is refused. Tool failures return a generalized message to
+  the client; exception detail stays in the server log.
 
 ## Reachability
 
@@ -85,6 +95,13 @@ client reaches it through the existing tailnet hostname for HA
 (`<ha-host>:8123`), same as the HA UI. No new port and no new
 Tailscale Service are required. (If the owner later wants a dedicated
 service name, that is a deployment choice, not a code change.)
+
+**Transport security requirement:** the bearer token is the only
+authentication on this endpoint, so it must only ever be reached over
+a trusted, encrypted path — Tailscale (WireGuard) or a TLS
+terminator. Never expose Home Assistant's plain-HTTP port directly
+to the internet or an untrusted network with this endpoint enabled;
+the integration logs this reminder at registration time.
 
 ## manifest changes
 
